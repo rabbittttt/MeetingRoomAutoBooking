@@ -56,6 +56,18 @@ class BrowserProfileStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.launch.await_count, 2)
         self.assert_launch_arguments_unchanged()
 
+    async def test_profile_contention_does_not_retry_launch_after_release_deadline(self):
+        deadline_reached = asyncio.Event()
+        self.launch.side_effect = RuntimeError(BUSY)
+
+        async def finish_release_window(_delay):
+            deadline_reached.set()
+
+        with patch.object(core, 'sleep_or_stop', finish_release_window):
+            self.assertIsNone(await core.launch_booking_browser(
+                self.playwright, expired=deadline_reached.is_set))
+        self.launch.assert_awaited_once()
+
     async def test_three_busy_attempts_raise_actionable_error_without_raw_browser_trace(self):
         self.launch.side_effect = RuntimeError(BUSY)
         with self.assertRaisesRegex(RuntimeError, '登录资料目录仍被占用') as caught:

@@ -232,7 +232,8 @@ class StopMessageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLogs(level="WARNING") as captured:
             await core.main("both")
         self.assertTrue(core.STOP_REQUESTED.is_set())
-        context.close.assert_awaited_once()
+        playwright.chromium.launch_persistent_context.assert_not_awaited()
+        context.close.assert_not_awaited()
         self.assertTrue(any("页面关键控件结构异常" in message for message in captured.output))
         self.assertFalse(any("已响应停止请求" in message for message in captured.output))
 

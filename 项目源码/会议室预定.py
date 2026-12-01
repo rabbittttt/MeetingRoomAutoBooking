@@ -29,6 +29,7 @@ import logging
 import sys
 import time as monotonic_time
 import re
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -523,7 +524,7 @@ class ConciseLogFilter(logging.Filter):
     """界面保留进度和真正异常；磁盘日志不使用此过滤器。"""
     INFO_PREFIXES = (
         "日志：", "[启动]", "[账号验证]", "[登录] 单页认证成功", "[W3备用登录]",
-        "[到点抢订]", "[房间未显示]", "[候补] 开始监控", "[候补] 时段完成",
+        "[到点抢订]", "[浏览器]", "[房间未显示]", "[候补] 开始监控", "[候补] 时段完成",
         "[候补] 已达到", "[候补] 所有时段", "[候补] 已停止", "[退出]",
     )
 
@@ -2038,7 +2039,7 @@ async def auth_preflight(page: Page) -> bool:
             reason = ("页面加载或认证等待超时" if isinstance(exc, (PlaywrightTimeout, TimeoutError))
                       else "页面加载或认证未完成")
             if attempt == AUTH_INITIAL_ATTEMPTS:
-                logging.error("[登录] %d轮认证均未完成；本次任务结束，请检查登录页面", attempt)
+                logging.error("[登录] %d轮认证均未完成；请检查登录页面", attempt)
                 await save_debug(page, "登录未完成", mask_inputs=True)
                 return False
             logging.warning("[登录重试] 第%d/%d轮未完成｜%s；%.1f秒后重新访问会议室页面",
@@ -2056,6 +2057,10 @@ class PagePool:
         # 此锁保护工作页池在到点抢订/候补之间的共享，不锁各页面填表。
         self.lock = asyncio.Lock()
         self._cleanup_tasks = set()
+
+    @property
+    def first_page(self) -> Page:
+        return self._pages[0]
 
     async def _close_unused_page(self, page: Page) -> None:
         try:
@@ -3063,7 +3068,7 @@ async def prepare_until_release(page: Page, room: RoomSpec, target: Target,
     return last_result
 
 
-async def run_release_batch(pool: PagePool, release_priority: asyncio.Event,
+async def run_release_batch(pool: PagePool | BookingBrowserSessions, release_priority: asyncio.Event,
                             registry: dict[str, BookingJob], batch: ReleaseDayBatch) -> None:
     """只处理本放号日开放的任务：首次认证错峰，其余并发。"""
     if STOP_REQUESTED.is_set():
@@ -3109,7 +3114,7 @@ async def run_release_batch(pool: PagePool, release_priority: asyncio.Event,
     if now_cn() < guard:
         await wait_until(guard)
     release_priority.set()
-    logging.info("[到点抢订] 开始接管工作页面；候补停止新提交，在途请求收齐回执后让路")
+    logging.info("[到点抢订] 即将开始准备；候补停止新提交，在途请求收齐回执后让路")
     # 开点通知独立于页面准备/页面池等待，不能让慢页把“到点”日志拖迟。
     # 这是当前准备状态快照，并不表示已向服务器提交。
     page_phases = {(target.key, room.area, room.name): "等待页面" for target, room in active_pairs}
@@ -3127,7 +3132,21 @@ async def run_release_batch(pool: PagePool, release_priority: asyncio.Event,
 
     opening_observer = asyncio.create_task(observe_opening())
     try:
-        async with pool.lock:
+        async with AsyncExitStack() as batch_session:
+            if isinstance(pool, BookingBrowserSessions):
+                if now_cn() < prepare_at:
+                    await wait_until(prepare_at)
+                active_pairs = [(t, r) for t, r in active_pairs if is_pending(t)]
+                if not active_pairs:
+                    return
+                pool = await batch_session.enter_async_context(
+                    pool.use(expired=lambda: now_cn() >= deadline))
+                if pool is None:
+                    if now_cn() >= deadline:
+                        for target, room in active_pairs:
+                            booking_result("到点抢订", target, room, "expired")
+                    return
+            await batch_session.enter_async_context(pool.lock)
             active_pairs = [(t, r) for t, r in active_pairs if is_pending(t)]
             if not active_pairs:
                 return
@@ -3224,7 +3243,7 @@ async def run_release_batch(pool: PagePool, release_priority: asyncio.Event,
         logging.info("[到点抢订] 已释放工作标签页")
 
 
-async def run_release(pool: PagePool, release_priority: asyncio.Event,
+async def run_release(pool: PagePool | BookingBrowserSessions, release_priority: asyncio.Event,
                       registry: dict[str, BookingJob]) -> None:
     """手动目标执行一次；每周目标按实际放号日滚动排程，已错过的周期批次自动跳过。"""
     manual = parse_targets(RELEASE_TARGETS, "到点抢订")
@@ -3395,8 +3414,14 @@ async def watch_cycle(pages: list[Page] | AsyncIterator[Page], job: BookingJob, 
         raise errors[0]
 
 
-async def run_watch(pool: PagePool, release_priority: asyncio.Event,
+async def run_watch(pool: PagePool | BookingBrowserSessions, release_priority: asyncio.Event,
                     registry: dict[str, BookingJob]) -> None:
+    async with AsyncExitStack() as watch_session:
+        await _watch_until_done(pool, release_priority, registry, watch_session)
+
+
+async def _watch_until_done(pool: PagePool | BookingBrowserSessions, release_priority: asyncio.Event,
+                            registry: dict[str, BookingJob], watch_session: AsyncExitStack) -> None:
     if not WATCH_TARGETS:
         logging.warning("[候补] WATCH_TARGETS 为空，不执行")
         return
@@ -3412,6 +3437,15 @@ async def run_watch(pool: PagePool, release_priority: asyncio.Event,
     if not jobs:
         logging.warning("[候补] 没有有效候补目标")
         return
+
+    def is_pending(job: BookingJob) -> bool:
+        return (not job.done.is_set() and not job.uncertain.is_set()
+                and (not WATCH_STOP_AT_MEETING_START or now_cn() < job.target.start_dt))
+
+    if isinstance(pool, BookingBrowserSessions) and any(is_pending(job) for job in jobs):
+        pool = await watch_session.enter_async_context(pool.use())
+        if pool is None:
+            return
 
     # 所有工作标签共用唯一的候补轮询时钟：整轮开始时记时，全部标签并发填表；
     # 下一轮绝不与上一轮重叠，轮间等待=max(0, 周期-本轮实际耗时)。
@@ -3448,8 +3482,7 @@ async def run_watch(pool: PagePool, release_priority: asyncio.Event,
                 reported_started.add(job.target.key)
                 logging.info("[候补] 已停止此目标｜%s｜已到会议开始时间%s，不再尝试预订",
                              job.target.key, job.target.start_dt.strftime('%Y-%m-%d %H:%M:%S'))
-        remaining = [j for j in jobs if not j.done.is_set() and not j.uncertain.is_set()
-                     and (not WATCH_STOP_AT_MEETING_START or now_cn() < j.target.start_dt)]
+        remaining = [j for j in jobs if is_pending(j)]
         if not remaining:
             success_count = sum(j.done.is_set() for j in jobs)
             uncertain_count = sum(j.uncertain.is_set() and not j.done.is_set() for j in jobs)
@@ -3558,10 +3591,14 @@ def is_browser_profile_busy(exc: BaseException) -> bool:
     return "profile appears to be in use by another" in message
 
 
-async def launch_booking_browser(playwright: Playwright) -> BrowserContext:
+async def launch_booking_browser(
+    playwright: Playwright, *, expired: Callable[[], bool] | None = None,
+) -> BrowserContext | None:
     """给上次浏览器退出留出短暂时间；不删除资料、不结束未知进程。"""
     for attempt in range(1, BROWSER_LAUNCH_ATTEMPTS + 1):
         raise_if_run_stopped()
+        if expired is not None and expired():
+            return None
         try:
             return await playwright.chromium.launch_persistent_context(
                 user_data_dir=str(PROFILE_DIR), channel=BROWSER_CHANNEL,
@@ -3571,6 +3608,8 @@ async def launch_booking_browser(playwright: Playwright) -> BrowserContext:
         except Exception as exc:
             if not is_browser_profile_busy(exc):
                 raise
+            if expired is not None and expired():
+                return None
             if attempt == BROWSER_LAUNCH_ATTEMPTS:
                 raise RuntimeError(
                     f'浏览器登录资料目录仍被占用：{PROFILE_DIR}。'
@@ -3580,6 +3619,108 @@ async def launch_booking_browser(playwright: Playwright) -> BrowserContext:
                             attempt, BROWSER_LAUNCH_ATTEMPTS, BROWSER_LAUNCH_RETRY_SECONDS, PROFILE_DIR)
             await sleep_or_stop(BROWSER_LAUNCH_RETRY_SECONDS)
     raise RuntimeError('浏览器启动重试次数必须大于0')
+
+
+@asynccontextmanager
+async def open_booking_pool(expired: Callable[[], bool] | None) -> AsyncIterator[PagePool | None]:
+    """使用原浏览器资料打开一个会话，离开时一并关闭工作页和浏览器。"""
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    async with async_playwright() as p:
+        context = await launch_booking_browser(p, expired=expired)
+        if context is None:
+            yield None
+            return
+        closing = False
+
+        def on_unexpected_context_close(_context) -> None:
+            if not closing:
+                DRIVER_LOST.set()
+                logging.error("[浏览器连接中断] Chrome 浏览器上下文意外关闭；检查是否手动关闭浏览器、公司策略终止进程或 Chrome 崩溃")
+
+        def watch_page_crash(page: Page) -> None:
+            def on_page_crash(_page) -> None:
+                if not closing:
+                    DRIVER_LOST.set()
+                    logging.error("[浏览器页面崩溃] %s；停止抢订和候补，避免结果不明时重复提交", page.url)
+            page.on("crash", on_page_crash)
+
+        async def prepare_first_page() -> Page | None:
+            logging.info("[浏览器] 已打开工作窗口，开始登录检查")
+            # 持久化Chrome通常自带一个about:blank页，直接使用，不再多开登录标签。
+            if context.pages:
+                first_page = context.pages[0]
+                logging.info("[页面] 复用Chrome初始标签，当前标签数量=%d", len(context.pages))
+            else:
+                first_page = await context.new_page()
+                logging.info("[页面] Chrome没有初始标签，新建首个标签")
+            if not await auth_preflight(first_page):
+                logging.error("[登录] 登录检查未通过，本轮无法使用工作页面")
+                return None
+            # 关闭之前自动化遗留的多余空白页；绝不关闭认证/会议室页面。
+            for extra in list(context.pages):
+                if extra != first_page and not extra.is_closed() and extra.url == "about:blank":
+                    await extra.close()
+                    logging.info("[页面] 已清理多余的about:blank标签")
+            return first_page
+
+        try:
+            context.set_default_timeout(ACTION_TIMEOUT_MS)
+            context.on("close", on_unexpected_context_close)
+            context.on("page", watch_page_crash)
+            for existing_page in context.pages:
+                watch_page_crash(existing_page)
+            raise_if_run_stopped()
+            try:
+                first_page = (await prepare_first_page() if expired is None else
+                              await interruptible_preparation(prepare_first_page(), expired))
+            except PreparationInterrupted:
+                logging.warning("[浏览器] 已到本轮截止，结束登录检查")
+                first_page = None
+            raise_if_run_stopped()
+            yield PagePool(context, first_page) if first_page is not None else None
+        finally:
+            closing = True
+            try:
+                if not DRIVER_LOST.is_set():
+                    await asyncio.wait_for(context.close(), timeout=8)
+                    logging.info("[浏览器] 已关闭工作窗口")
+            except Exception as close_exc:
+                logging.warning("[退出清理] Chrome 关闭请求失败（不代表预订失败）：%s",
+                                str(close_exc).splitlines()[0])
+
+
+class BookingBrowserSessions:
+    """抢订按批次使用页面，候补按监控任务使用页面。最后一个使用者退出时关闭浏览器。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._pool: PagePool | None = None
+        self._users = 0
+        self._resources = AsyncExitStack()
+
+    @asynccontextmanager
+    async def use(self, *, expired: Callable[[], bool] | None = None) -> AsyncIterator[PagePool | None]:
+        pool = None
+        async with self._lock:
+            raise_if_run_stopped()
+            if expired is None or not expired():
+                if self._pool is None:
+                    async with AsyncExitStack() as opening:
+                        self._pool = await opening.enter_async_context(open_booking_pool(expired))
+                        if self._pool is not None:
+                            self._resources = opening.pop_all()
+                pool = self._pool
+                if pool is not None:
+                    self._users += 1
+        try:
+            yield pool
+        finally:
+            if pool is not None:
+                async with self._lock:
+                    self._users -= 1
+                    if self._users == 0:
+                        self._pool = None
+                        await self._resources.aclose()
 
 
 async def main(mode: Literal["release", "watch", "both", "list-rooms"]) -> None:
@@ -3611,80 +3752,35 @@ async def main(mode: Literal["release", "watch", "both", "list-rooms"]) -> None:
     if STOP_REQUESTED.is_set():
         logging.warning("[运行] 启动前已请求停止")
         return
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    async with async_playwright() as p:
-        context = await launch_booking_browser(p)
-        context.set_default_timeout(ACTION_TIMEOUT_MS)
-        lifecycle = {"closing": False}
 
-        def on_unexpected_context_close(_context) -> None:
-            if not lifecycle["closing"]:
-                DRIVER_LOST.set()
-                logging.error("[浏览器连接中断] Chrome 浏览器上下文意外关闭；检查是否手动关闭浏览器、公司策略终止进程或 Chrome 崩溃")
-
-        def watch_page_crash(page: Page) -> None:
-            def on_page_crash(_page) -> None:
-                DRIVER_LOST.set()
-                logging.error("[浏览器页面崩溃] %s；停止抢订和候补，避免结果不明时重复提交", page.url)
-            page.on("crash", on_page_crash)
-
-        context.on("close", on_unexpected_context_close)
-        context.on("page", watch_page_crash)
-        for existing_page in context.pages:
-            watch_page_crash(existing_page)
-        try:
-            # 持久化Chrome通常自带一个about:blank页，直接使用，不再多开登录标签。
-            if context.pages:
-                first_page = context.pages[0]
-                logging.info("[页面] 复用Chrome初始标签，当前标签数量=%d", len(context.pages))
-            else:
-                first_page = await context.new_page()
-                logging.info("[页面] Chrome没有初始标签，新建首个标签")
-            if not await auth_preflight(first_page):
-                logging.error("[停止] 登录检查未通过，不启动抢订/候补")
-                return
-            # 关闭之前自动化遗留的多余空白页；绝不关闭认证/会议室页面。
-            for extra in list(context.pages):
-                if extra != first_page and not extra.is_closed() and extra.url == "about:blank":
-                    await extra.close()
-                    logging.info("[页面] 已清理多余的about:blank标签")
-            if mode == "list-rooms":
-                await run_room_discovery(first_page)
-                return
-            pool = PagePool(context, first_page)
-            priority = asyncio.Event()
-            registry: dict[str, BookingJob] = {}
-            if mode == "release":
-                await run_release(pool, priority, registry)
-            elif mode == "watch":
-                await run_watch(pool, priority, registry)
-            else:
-                # 停止时允许两个并行模式均到达安全检查点，再统一关闭Chrome。
-                # 否则release等待期间先抛StopRequested可能使watch尚未收尾时就关闭浏览器。
-                await run_modes_safely(
-                    run_release(pool, priority, registry),
-                    run_watch(pool, priority, registry),
-                )
-            if reason := run_stop_reason():
-                logging.warning("[运行] %s；本次任务已停止", reason)
-        except StopRequested as exc:
-            logging.warning("[运行] %s；正在安全关闭浏览器", run_stop_reason() or str(exc))
-            return
-        except Exception:
-            logging.exception("[主流程异常] 运行中发生未处理异常，下面保留原始堆栈供排查")
-            raise
-        finally:
-            lifecycle["closing"] = True
-            try:
-                # 如果驱动已经断连，context.close() 本身还会抛异常。
-                # 关闭失败只记警告，不能覆盖导致退出的原始异常。
-                if not DRIVER_LOST.is_set():
-                    await asyncio.wait_for(context.close(), timeout=8)
-            except Exception as close_exc:
-                logging.warning("[退出清理] Chrome 关闭请求失败（不代表预订失败）：%s",
-                                str(close_exc).splitlines()[0])
-            logging.info("[退出] 主流程结束；Chrome 连接状态=%s",
-                         "已断开" if DRIVER_LOST.is_set() else "未检测到异常断连")
+    browser = BookingBrowserSessions()
+    priority = asyncio.Event()
+    registry: dict[str, BookingJob] = {}
+    try:
+        if mode == "list-rooms":
+            async with browser.use() as pool:
+                if pool is not None:
+                    await run_room_discovery(pool.first_page)
+        elif mode == "release":
+            await run_release(browser, priority, registry)
+        elif mode == "watch":
+            await run_watch(browser, priority, registry)
+        else:
+            # 等两个模式各自收完在途回执，最后一个使用者再关浏览器。
+            await run_modes_safely(
+                run_release(browser, priority, registry),
+                run_watch(browser, priority, registry),
+            )
+        if reason := run_stop_reason():
+            logging.warning("[运行] %s；本次任务已停止", reason)
+    except StopRequested as exc:
+        logging.warning("[运行] %s；本次任务已停止", run_stop_reason() or str(exc))
+    except Exception:
+        logging.exception("[主流程异常] 运行中发生未处理异常，下面保留原始堆栈供排查")
+        raise
+    finally:
+        logging.info("[退出] 主流程结束；Chrome 连接状态=%s",
+                     "已断开" if DRIVER_LOST.is_set() else "未检测到异常断连")
 
 
 def apply_gui_settings(settings: dict) -> None:
