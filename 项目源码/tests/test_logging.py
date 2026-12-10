@@ -138,7 +138,7 @@ class LoggingOutputTests(unittest.TestCase):
                            "ValueError: critical receipt marker", "提交结果待确认"):
                 self.assertIn(marker, gui_text)
             progress = next(text for text in displayed.messages if "progress-marker" in text)
-            self.assertRegex(progress, r"^\d{2}:\d{2}:\d{2} \| \[候补\]")
+            self.assertRegex(progress, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| \[候补\]")
             self.assertNotIn("INFO", progress)
             self.assertRegex(file_text, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} \| INFO")
             self.assertNotIn("\x1b[", file_text)

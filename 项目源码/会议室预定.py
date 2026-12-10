@@ -575,7 +575,7 @@ def setup_logging() -> None:
     file_handler = logging.FileHandler(log_path, encoding="utf-8")
     file_handler.setFormatter(logging.Formatter(fmt))
     display_fmt = fmt if VERBOSE_LOGS else "%(asctime)s | %(message)s"
-    display_datefmt = None if VERBOSE_LOGS else "%H:%M:%S"
+    display_datefmt = None if VERBOSE_LOGS else "%Y-%m-%d %H:%M:%S"
     handlers: list[logging.Handler] = [file_handler]
     # PyInstaller --windowed下stdout和stderr可能为None，不能直接创建StreamHandler。
     if sys.stdout is not None:
