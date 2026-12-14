@@ -28,10 +28,9 @@ class LauncherPathTests(unittest.TestCase):
         self.project.mkdir(parents=True)
         self.outside = Path(temporary.name).resolve() / 'unrelated cwd'
         self.outside.mkdir()
-        for name in ('一键打包EXE.cmd', 'run-project.ps1', '启动会议室预定.cmd'):
+        for name in ('一键打包EXE.cmd', 'run-project.ps1'):
             shutil.copy2(ROOT / name, self.project / name)
-        for name in ('build_exe.py','会议室自动抢订_GUI.py'):
-            (self.project / name).write_text(PROBE, encoding='utf-8')
+        (self.project / 'build_exe.py').write_text(PROBE, encoding='utf-8')
         self.env = {k:v for k,v in os.environ.items() if k != 'BOOKING_PYTHON'}
         self.env.update(PROJECT_NO_PAUSE='1',PYTHONIOENCODING='utf-8')
         self.python = self.environment(self.workspace)
@@ -41,8 +40,8 @@ class LauncherPathTests(unittest.TestCase):
         venv.EnvBuilder(with_pip=False).create(directory)
         return directory / 'Scripts/python.exe'
 
-    def launch(self, *args, filename='一键打包EXE.cmd'):
-        return subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c','call',str(self.project/filename),*args],
+    def launch(self, *args):
+        return subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c','call',str(self.project / '一键打包EXE.cmd'),*args],
                               cwd=self.outside, env=self.env,capture_output=True,encoding='utf-8',errors='replace',timeout=25)
 
     def selected(self, result):
@@ -70,9 +69,6 @@ class LauncherPathTests(unittest.TestCase):
         result=self.launch()
         self.assertNotEqual(result.returncode,0)
         self.assertIn('Project/.venv',result.stderr)
-
-    def test_gui_uses_the_same_workspace_environment(self):
-        self.assertTrue(Path(self.selected(self.launch(filename='启动会议室预定.cmd'))['executable']).samefile(self.python))
 
     def test_arguments_and_exit_status_are_preserved(self):
         result=self.launch('--profile','H7','return-23')

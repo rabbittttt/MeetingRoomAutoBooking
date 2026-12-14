@@ -16,7 +16,7 @@ Windows 会议室预约工具，支持到点抢订、每周固定任务及空闲
 
 Windows虚拟环境报“找不到 init.tcl”时，构建器会核对所选Python安装目录中的同版本Tcl/Tk文件，并在本次构建中临时指定目录、重新验证窗口创建。缺少文件时仍须修复基础Python的“tcl/tk and IDLE”组件；构建器不修改系统环境变量。EXE自检不继承这些临时目录。
 
-在 `项目源码` 中运行 `启动会议室预定.cmd` 启动源码界面，运行 `一键打包EXE.cmd` 选择构建区域；也可使用：
+在 `项目源码` 中运行 `一键打包EXE.cmd` 选择构建区域；也可使用：
 
 ```powershell
 .\run-project.ps1 build_exe.py --profile F5
